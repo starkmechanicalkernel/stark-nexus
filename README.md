@@ -204,6 +204,8 @@ To copy the database safely while the server runs: `sqlite3 nexus.db ".backup ba
 
 **What it is not:** Stark NEXUS is not end-to-end encrypted. The server decrypts messages to deliver them, so **whoever runs the server, and has the passphrase, can read them.** Run it yourself, or only join servers run by people you trust.
 
+**Coming:** end-to-end encryption, so that not even the server owner can read messages. See [how it will work](docs/end-to-end-encryption.md).
+
 ## Server options
 
 | Option | Environment variable | Default |

@@ -31,25 +31,36 @@ Made by [Stark Mechanical Kernel (StarkMK)](https://starkmk.com). Free and open 
 
 ## Quick start
 
-You need [Rust](https://www.rust-lang.org/tools/install) (1.80 or newer) to build it.
+**Install** (macOS and Linux, Intel or Apple silicon / ARM):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/starkmechanicalkernel/stark-nexus/main/install.sh | sh
+```
+
+The installer downloads the latest [release](https://github.com/starkmechanicalkernel/stark-nexus/releases), checks its SHA-256 checksum and puts two programs in `~/.local/bin`:
+
+| Program | What it is |
+|---|---|
+| `nexus` | The terminal app |
+| `nexus-server` | The server, with the web app built in |
+
+**Windows:** download the `.zip` from the [releases page](https://github.com/starkmechanicalkernel/stark-nexus/releases), unpack it and run `nexus.exe` in Windows Terminal or PowerShell.
+
+<details><summary>Build it yourself instead</summary>
+
+You need [Rust](https://www.rust-lang.org/tools/install) 1.80 or newer.
 
 ```sh
 git clone https://github.com/starkmechanicalkernel/stark-nexus.git
 cd stark-nexus
-cargo build --release
+cargo build --release      # programs end up in target/release/
 ```
-
-This builds two programs in `target/release/`:
-
-| Program | What it is |
-|---|---|
-| `nexus-server` | The server, with the web app built in |
-| `nexus` | The terminal app |
+</details>
 
 **1. Create your server.** You choose a passphrase. It encrypts everything, and **it cannot be recovered**, so write it down somewhere safe.
 
 ```sh
-./target/release/nexus-server init
+nexus-server init
 ```
 
 ```
@@ -60,7 +71,7 @@ Owner invite (use it once to create your own account):
 **2. Start it.**
 
 ```sh
-./target/release/nexus-server run
+nexus-server run
 ```
 
 **3. Create your account.** Open http://127.0.0.1:8765, choose **I have an invite**, paste the owner invite and pick a username.

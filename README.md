@@ -221,7 +221,7 @@ Other commands: `nexus-server invite --role member|moderator|admin|owner`, `nexu
 
 ## Protocol
 
-The apps talk to the server over a WebSocket at `/ws` with one JSON object per message. Clients send `{"op": "…"}` and the server answers `{"type": "…"}`. All messages are defined in [`proto/src/lib.rs`](proto/src/lib.rs), so you can write your own client or bot. Example:
+The apps talk to the server over a WebSocket at `/ws` with one JSON object per message. Clients send `{"op": "…"}` and the server answers `{"type": "…"}`. All messages are defined in [`proto/src/lib.rs`](proto/src/lib.rs), so you can write your own client or bot. The database layout is described, with a diagram, in [docs/database.md](docs/database.md). Example:
 
 ```json
 → {"op":"auth","passkey":"NX-ABCD2345-…"}

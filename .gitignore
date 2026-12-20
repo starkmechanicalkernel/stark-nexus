@@ -1,0 +1,10 @@
+/target
+# Your server data: never commit these. The key file and database together (plus the
+# passphrase) are everything; a copy in a repository stays in every clone forever.
+nexus-data/
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.pem
+.DS_Store

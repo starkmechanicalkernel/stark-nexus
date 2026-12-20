@@ -93,6 +93,85 @@ sequenceDiagram
 - When a contact **adds a device or resets their keys**, the conversation shows a warning, so you can check again before sharing something sensitive.
 - Admins can make a channel **verified devices only**.
 
+## What the server stores (planned database)
+
+End-to-end encryption adds a few tables to the server's database. Look at what is in them: only **public** keys and **sealed** data that the server cannot open. Private keys and the recovery key never appear anywhere on the server.
+
+```mermaid
+erDiagram
+    USERS ||--o{ DEVICES : "has"
+    DEVICES ||--o{ ONE_TIME_KEYS : "publishes"
+    USERS ||--o| CROSS_SIGNING_KEYS : "signs devices with"
+    DEVICES ||--o{ TO_DEVICE_QUEUE : "receives"
+    USERS ||--o| KEY_BACKUPS : "may keep"
+    CHANNELS ||--o{ MESSAGES : contains
+    DEVICES ||--o{ MESSAGES : "sends"
+
+    USERS {
+        text user_id PK "existing table"
+    }
+    CHANNELS {
+        text name PK "existing table"
+        bool encrypted "NEW: once on, never off"
+    }
+    DEVICES {
+        text device_id PK "random id"
+        text user_id FK
+        text identity_key "PUBLIC key (X25519)"
+        text signing_key "PUBLIC key (Ed25519)"
+        text signature "signed by the owner's keys"
+        text display_name "e.g. Ada's laptop"
+        int created "unix time"
+        int last_seen "unix time"
+    }
+    ONE_TIME_KEYS {
+        text key_id PK
+        text device_id FK
+        text public_key "PUBLIC key, used once then deleted"
+        bool fallback "used only when the others run out"
+    }
+    CROSS_SIGNING_KEYS {
+        text user_id PK,FK
+        text master_key "PUBLIC key"
+        text self_signing_key "PUBLIC key"
+        text user_signing_key "PUBLIC key"
+    }
+    TO_DEVICE_QUEUE {
+        int id PK
+        text to_device FK
+        text from_device "sender's device id"
+        blob sealed "SEALED: only that device can open it"
+        int created "deleted once delivered"
+    }
+    MESSAGES {
+        int id PK "existing table"
+        text channel FK
+        text sender_device FK "NEW"
+        text session_id "NEW: which channel key was used"
+        blob sealed "NEW: SEALED message, padded size"
+        int ts "unix time"
+    }
+    KEY_BACKUPS {
+        text user_id PK,FK
+        int version
+        blob sealed "SEALED with the user's recovery key"
+        int updated "unix time"
+    }
+```
+
+The same diagram as an image: [end-to-end-encryption-database.png](images/end-to-end-encryption-database.png).
+
+| Table | What it holds | Can the server read it? |
+|---|---|---|
+| `devices` | Each device's **public** keys, signed by its owner | They are public on purpose: others need them to lock messages for you |
+| `one_time_keys` | A stock of **public** one-time keys per device | Public; each is used once to start a conversation, then deleted |
+| `cross_signing_keys` | The **public** keys that prove "these devices are mine" | Public |
+| `to_device_queue` | Sealed key handovers and direct messages waiting for a device | **No.** Sealed for that one device; deleted after delivery |
+| `messages` (encrypted channels) | Sealed channel messages with the id of the channel key used | **No.** Only members with the channel key can open them |
+| `key_backups` | Your sealed key backup | **No.** Sealed with a recovery key that only you have |
+
+**Never stored on the server:** private keys, channel keys in readable form, the recovery key, or readable message text.
+
 ## What the server still sees
 
 End-to-end encryption hides **what** you say, not the fact **that** you talk.

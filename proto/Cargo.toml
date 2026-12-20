@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Wire protocol shared by the NEXUS Public server and clients"
+description = "Wire protocol shared by the Stark NEXUS server and clients"
 
 [dependencies]
 serde.workspace = true

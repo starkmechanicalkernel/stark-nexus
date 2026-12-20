@@ -1,4 +1,4 @@
-//! NEXUS Public server — self-hosted private messaging for you and your friends.
+//! Stark NEXUS server — self-hosted private messaging for you and your friends.
 //! Copyright 2026 Stark Mechanical Kernel (StarkMK). Apache License 2.0; see LICENSE and NOTICE.
 
 mod crypto;
@@ -26,7 +26,7 @@ const WEB_CLIENT: &str = include_str!("../web/index.html");
 const MAX_FRAME: usize = 64 * 1024;
 
 #[derive(Parser)]
-#[command(name = "nexus-server", version, about = "NEXUS Public — private messaging you host yourself, by StarkMK")]
+#[command(name = "nexus-server", version, about = "Stark NEXUS — private messaging you host yourself, by StarkMK")]
 struct Cli {
     /// Folder for the database and key file.
     #[arg(long, global = true, env = "NEXUS_DATA", default_value = "./nexus-data")]
@@ -48,7 +48,7 @@ enum Cmd {
         #[arg(long, env = "NEXUS_BIND", default_value = "127.0.0.1:8765")]
         bind: SocketAddr,
         /// Name shown in the clients.
-        #[arg(long, env = "NEXUS_NAME", default_value = "NEXUS")]
+        #[arg(long, env = "NEXUS_NAME", default_value = "Stark NEXUS")]
         name: String,
         /// TLS certificate (PEM). With --tls-key, the server speaks HTTPS/WSS itself.
         #[arg(long, env = "NEXUS_TLS_CERT", requires = "tls_key")]

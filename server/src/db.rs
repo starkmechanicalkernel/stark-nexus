@@ -107,7 +107,7 @@ impl Db {
         let salt = crypto::random_bytes(16);
         conn.execute("INSERT INTO meta (k, v) VALUES ('salt', ?1)", params![salt])?;
         let vault = Vault::derive(passphrase, &salt, key_file)?;
-        conn.execute("INSERT INTO meta (k, v) VALUES ('check', ?1)", params![vault.seal("nexus-public")])?;
+        conn.execute("INSERT INTO meta (k, v) VALUES ('check', ?1)", params![vault.seal("stark-nexus")])?;
         let db = Db { conn, vault };
         for (name, desc) in [("general", "Everything and anything"), ("random", "Links, jokes and the rest")] {
             db.create_channel(name, desc)?;
@@ -125,7 +125,7 @@ impl Db {
         let salt: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k = 'salt'", [], |r| r.get(0))?;
         let check: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k = 'check'", [], |r| r.get(0))?;
         let vault = Vault::derive(passphrase, &salt, key_file)?;
-        if vault.open(&check).ok().as_deref() != Some("nexus-public") {
+        if vault.open(&check).ok().as_deref() != Some("stark-nexus") {
             bail!("wrong passphrase or key file");
         }
         Ok(Db { conn, vault })

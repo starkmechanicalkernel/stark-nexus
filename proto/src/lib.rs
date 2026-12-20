@@ -1,4 +1,4 @@
-//! NEXUS Public wire protocol.
+//! Stark NEXUS wire protocol.
 //!
 //! Every frame is one JSON object over a WebSocket. Clients send `{"op": ...}` frames
 //! ([`ClientMsg`]); the server sends `{"type": ...}` frames ([`ServerMsg`]).

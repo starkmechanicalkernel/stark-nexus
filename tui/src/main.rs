@@ -1,4 +1,4 @@
-//! NEXUS Public terminal client.
+//! Stark NEXUS terminal client.
 //! Copyright 2026 Stark Mechanical Kernel (StarkMK). Apache License 2.0; see LICENSE and NOTICE.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 #[derive(Parser)]
-#[command(name = "nexus", version, about = "NEXUS Public terminal client, by StarkMK")]
+#[command(name = "nexus", version, about = "Stark NEXUS terminal client, by StarkMK")]
 struct Cli {
     /// Server address, e.g. chat.example.com, https://chat.example.com or http://127.0.0.1:8765
     server: String,
@@ -58,7 +58,7 @@ fn ws_url(server: &str) -> String {
 // ── saved sessions ──────────────────────────────────────────────────────────
 
 fn sessions_path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("nexus-public").join("sessions.json")
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("stark-nexus").join("sessions.json")
 }
 
 fn load_sessions() -> HashMap<String, String> {

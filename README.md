@@ -1,8 +1,8 @@
-# NEXUS Public
+# Stark NEXUS
 
 **Private messaging you host yourself — for you and your friends.**
 
-NEXUS Public is a small chat server and two apps (web and terminal) that you run on your own machine: a home server, a Raspberry Pi, or a small cloud server. Nobody else is in the middle. There is no company reading along, no ads, no tracking and no phone-home.
+Stark NEXUS is a small chat server and two apps (web and terminal) that you run on your own machine: a home server, a Raspberry Pi, or a small cloud server. Nobody else is in the middle. There is no company reading along, no ads, no tracking and no phone-home.
 
 - **Invitation only.** Nobody can sign up without a one-time invite code from someone already inside.
 - **Passkey accounts.** Each account gets one passkey, shown once. No passwords to leak and no "forgot password" to trick.
@@ -34,8 +34,8 @@ Made by [Stark Mechanical Kernel (StarkMK)](https://starkmk.com). Free and open 
 You need [Rust](https://www.rust-lang.org/tools/install) (1.80 or newer) to build it.
 
 ```sh
-git clone https://github.com/starkmechanicalkernel/nexus-public.git
-cd nexus-public
+git clone https://github.com/starkmechanicalkernel/stark-nexus.git
+cd stark-nexus
 cargo build --release
 ```
 
@@ -141,7 +141,7 @@ sudo chown nexus /etc/nexus-passphrase && sudo chmod 400 /etc/nexus-passphrase
 
 ```ini
 [Unit]
-Description=NEXUS Public
+Description=Stark NEXUS
 After=network.target
 
 [Service]
@@ -191,7 +191,7 @@ To copy the database safely while the server runs: `sqlite3 nexus.db ".backup ba
 | Limits | 30 messages per 10 seconds per connection, 4000 characters per message, sign-in within 30 seconds. |
 | Deleting | Deleting an account deletes everything it wrote. Nothing is kept. |
 
-**What it is not:** NEXUS Public is not end-to-end encrypted. The server decrypts messages to deliver them, so **whoever runs the server, and has the passphrase, can read them.** Run it yourself, or only join servers run by people you trust.
+**What it is not:** Stark NEXUS is not end-to-end encrypted. The server decrypts messages to deliver them, so **whoever runs the server, and has the passphrase, can read them.** Run it yourself, or only join servers run by people you trust.
 
 ## Server options
 
@@ -232,7 +232,7 @@ The repository has three parts: `proto/` (the shared protocol), `server/` (the s
 
 ## Credit and licence
 
-NEXUS Public is free and open source under the **[Apache License 2.0](LICENSE)**.
+Stark NEXUS is free and open source under the **[Apache License 2.0](LICENSE)**.
 Copyright © 2026 Stark Mechanical Kernel (StarkMK).
 
 You may use it, change it, and run it for yourself, your friends or your organisation. In return, **you must credit StarkMK**:
@@ -241,8 +241,8 @@ You may use it, change it, and run it for yourself, your friends or your organis
 2. **If you change the code**, say so in the files you changed.
 3. **If you run a public server or build on it,** we ask you to show this line somewhere visible, for example on the sign-in page or in an about screen:
 
-   > Powered by NEXUS Public by StarkMK — https://starkmk.com
+   > Powered by Stark NEXUS by StarkMK — https://starkmk.com
 
 The software comes "as is", without warranty; see the licence for details.
 
-Questions, bugs and ideas: open an issue on [GitHub](https://github.com/starkmechanicalkernel/nexus-public/issues) or write through [starkmk.com/contact](https://starkmk.com/contact/).
+Questions, bugs and ideas: open an issue on [GitHub](https://github.com/starkmechanicalkernel/stark-nexus/issues) or write through [starkmk.com/contact](https://starkmk.com/contact/).

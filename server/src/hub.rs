@@ -23,6 +23,9 @@ pub struct Conn {
     pub channels: HashSet<String>,
     pub tx: UnboundedSender<Out>,
     sent: Vec<Instant>,
+    /// The device this connection said it is, for encrypted messages.
+    pub device: Option<String>,
+    pub synced: bool,
 }
 
 pub struct Config {
@@ -33,7 +36,8 @@ pub struct Config {
 pub struct Hub {
     pub db: Mutex<Db>,
     pub config: Config,
-    conns: Mutex<HashMap<u64, Conn>>,
+    pub(crate) conns: Mutex<HashMap<u64, Conn>>,
+    pub(crate) helpers: crate::relay::HelpersCell,
     next_id: AtomicU64,
 }
 
@@ -43,14 +47,14 @@ fn frame(msg: &ServerMsg) -> String {
 
 impl Hub {
     pub fn new(db: Db, config: Config) -> Arc<Hub> {
-        Arc::new(Hub { db: Mutex::new(db), config, conns: Mutex::new(HashMap::new()), next_id: AtomicU64::new(1) })
+        Arc::new(Hub { db: Mutex::new(db), config, conns: Mutex::new(HashMap::new()), helpers: Default::default(), next_id: AtomicU64::new(1) })
     }
 
     pub fn connect(&self, tx: UnboundedSender<Out>) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let hello = ServerMsg::Hello { server: self.config.name.clone(), version: env!("CARGO_PKG_VERSION").into(), protocol: PROTOCOL_VERSION };
         let _ = tx.send(Out::Frame(frame(&hello)));
-        self.conns.lock().unwrap().insert(id, Conn { user: None, token: None, channels: HashSet::new(), tx, sent: Vec::new() });
+        self.conns.lock().unwrap().insert(id, Conn { user: None, token: None, channels: HashSet::new(), tx, sent: Vec::new(), device: None, synced: false });
         id
     }
 
@@ -68,7 +72,7 @@ impl Hub {
         self.conns.lock().unwrap().get(&id).map(|c| c.user.is_some()).unwrap_or(false)
     }
 
-    fn send(&self, id: u64, msg: &ServerMsg) {
+    pub(crate) fn send(&self, id: u64, msg: &ServerMsg) {
         if let Some(c) = self.conns.lock().unwrap().get(&id) {
             let _ = c.tx.send(Out::Frame(frame(msg)));
         }
@@ -120,6 +124,8 @@ impl Hub {
                 let _ = c.tx.send(Out::Frame(f.clone()));
                 let _ = c.tx.send(Out::Close);
                 c.user = None;
+                c.device = None;
+                c.synced = false;
                 c.channels.clear();
             }
         }
@@ -133,7 +139,7 @@ impl Hub {
         self.conns.lock().unwrap().get(&id).map(|c| c.channels.clone()).unwrap_or_default()
     }
 
-    fn rate_ok(&self, id: u64) -> bool {
+    pub(crate) fn rate_ok(&self, id: u64) -> bool {
         let mut conns = self.conns.lock().unwrap();
         let Some(c) = conns.get_mut(&id) else { return false };
         let now = Instant::now();
@@ -146,7 +152,8 @@ impl Hub {
     }
 
     fn channel_list(&self, id: u64) -> Vec<ChannelInfo> {
-        let joined = self.joined(id);
+        let mut joined = self.joined(id);
+        if let Some(me) = self.me(id) { joined.extend(self.db.lock().unwrap().subscriptions(&me.id).unwrap_or_default()); }
         self.db.lock().unwrap().list_channels(&|n| joined.contains(n)).unwrap_or_default()
     }
 
@@ -284,18 +291,17 @@ impl Hub {
 
             (ClientMsg::Join { channel }, Some(me)) => {
                 let channel = clean_channel(&channel);
-                let (exists, history) = {
-                    let db = self.db.lock().unwrap();
-                    (db.channel_exists(&channel).unwrap_or(false), db.history(&channel, None).unwrap_or_default())
-                };
+                let exists = self.db.lock().unwrap().channel_exists(&channel).unwrap_or(false);
                 if !exists {
                     return self.reply_err(id, "NOT_FOUND", format!("#{channel} does not exist."));
                 }
                 let newly = self.conns.lock().unwrap().get_mut(&id).map(|c| c.channels.insert(channel.clone())).unwrap_or(false);
-                self.send(id, &ServerMsg::History { channel: channel.clone(), joined: true, messages: history });
+                let _ = self.db.lock().unwrap().subscribe(&channel, &me.id, true);
+                self.send(id, &ServerMsg::History { channel: channel.clone(), joined: true, messages: vec![] });
                 if newly {
                     self.broadcast_channel(&channel, &ServerMsg::System { channel: channel.clone(), text: format!("{} joined", me.name) }, Some(id));
                 }
+                self.help_channel(&channel);
             }
 
             (ClientMsg::Leave { channel }, Some(me)) => {
@@ -304,97 +310,18 @@ impl Hub {
                 if was {
                     self.broadcast_channel(&channel, &ServerMsg::System { channel: channel.clone(), text: format!("{} left", me.name) }, Some(id));
                 }
-                self.send(id, &ServerMsg::Left { channel });
+                let _ = self.db.lock().unwrap().subscribe(&channel, &me.id, false);
+                self.send(id, &ServerMsg::Left { channel: channel.clone() });
+                self.help_channel(&channel);
             }
 
-            (ClientMsg::Msg { channel, text }, Some(me)) => {
-                let channel = clean_channel(&channel);
-                let text = text.trim().to_string();
-                if text.is_empty() {
-                    return true;
-                }
-                if text.chars().count() > MAX_TEXT {
-                    return self.reply_err(id, "TOO_LONG", format!("Messages can be at most {MAX_TEXT} characters."));
-                }
-                if !self.joined(id).contains(&channel) {
-                    return self.reply_err(id, "NOT_JOINED", format!("Join #{channel} first."));
-                }
-                if !self.rate_ok(id) {
-                    return self.reply_err(id, "RATE_LIMITED", "Slow down a little.");
-                }
-                if let Some(e) = self.muted_text(&me) {
-                    return self.reply_err(id, "MUTED", e);
-                }
-                match self.db.lock().unwrap().store_message(&channel, &me, &text) {
-                    Ok(m) => self.broadcast_channel(&channel, &ServerMsg::Msg { message: m }, None),
-                    Err(_) => self.send(id, &ServerMsg::err("SERVER", "Could not save the message.")),
-                }
+            // Nothing readable is taken in or given out, so a client can never fall back to it.
+            (ClientMsg::Msg { .. } | ClientMsg::Dm { .. } | ClientMsg::History { .. } | ClientMsg::Search { .. } | ClientMsg::DmHistory { .. } | ClientMsg::DmList, Some(_)) => {
+                self.send(id, &ServerMsg::err("ENCRYPTED_ONLY", "This server only takes end-to-end encrypted messages. Use the newest terminal app."))
             }
 
-            (ClientMsg::History { channel, before }, Some(_)) => {
-                let channel = clean_channel(&channel);
-                let messages = self.db.lock().unwrap().history(&channel, before).unwrap_or_default();
-                self.send(id, &ServerMsg::History { channel, joined: false, messages });
-            }
-
-            (ClientMsg::Search { channel, query }, Some(_)) => {
-                let channel = clean_channel(&channel);
-                let query = query.trim().to_string();
-                if query.len() < 2 {
-                    return self.reply_err(id, "BAD_REQUEST", "Search for at least 2 characters.");
-                }
-                let messages = self.db.lock().unwrap().search(&channel, &query).unwrap_or_default();
-                self.send(id, &ServerMsg::SearchResults { channel, query, messages });
-            }
-
-            (ClientMsg::Dm { to, text }, Some(me)) => {
-                let text = text.trim().to_string();
-                if text.is_empty() {
-                    return true;
-                }
-                if text.chars().count() > MAX_TEXT {
-                    return self.reply_err(id, "TOO_LONG", format!("Messages can be at most {MAX_TEXT} characters."));
-                }
-                let Some(other) = self.find_user(&to) else {
-                    return self.reply_err(id, "NOT_FOUND", format!("No user called {}.", clean_user(&to)));
-                };
-                if other.id == me.id {
-                    return self.reply_err(id, "BAD_REQUEST", "That is you.");
-                }
-                if !self.rate_ok(id) {
-                    return self.reply_err(id, "RATE_LIMITED", "Slow down a little.");
-                }
-                if let Some(e) = self.muted_text(&me) {
-                    return self.reply_err(id, "MUTED", e);
-                }
-                let blocked = self.db.lock().unwrap().is_blocked(&other.id, &me.id).unwrap_or(false);
-                if blocked {
-                    // The sender is not told they are blocked; the message is just not delivered or kept.
-                    let fake = DirectMessage { id: 0, from: me.name.clone(), to: other.name.clone(), text, ts: now() };
-                    self.send(id, &ServerMsg::Dm { message: fake });
-                    return true;
-                }
-                match self.db.lock().unwrap().store_dm(&me, &other, &text) {
-                    Ok(m) => {
-                        self.send_to_user(&me.id, &ServerMsg::Dm { message: m.clone() });
-                        self.send_to_user(&other.id, &ServerMsg::Dm { message: m });
-                    }
-                    Err(_) => self.send(id, &ServerMsg::err("SERVER", "Could not save the message.")),
-                }
-            }
-
-            (ClientMsg::DmHistory { with, before }, Some(me)) => {
-                let Some(other) = self.find_user(&with) else {
-                    return self.reply_err(id, "NOT_FOUND", format!("No user called {}.", clean_user(&with)));
-                };
-                let messages = self.db.lock().unwrap().dm_history(&me, &other, before).unwrap_or_default();
-                self.send(id, &ServerMsg::DmHistory { with: other.name, messages });
-            }
-
-            (ClientMsg::DmList, Some(me)) => {
-                let conversations = self.db.lock().unwrap().dm_list(&me).unwrap_or_default();
-                self.send(id, &ServerMsg::DmList { conversations });
-            }
+            (m @ (ClientMsg::Device { .. } | ClientMsg::Packages { .. } | ClientMsg::GroupStart { .. } | ClientMsg::Commit { .. } | ClientMsg::Sealed { .. } | ClientMsg::Ack { .. }
+                | ClientMsg::Rejoin { .. } | ClientMsg::BackupPut { .. } | ClientMsg::BackupGet | ClientMsg::Devices | ClientMsg::DeviceRemove { .. }), Some(me)) => return self.handle_e2e(id, me, m),
 
             (ClientMsg::CreateChannel { name, description }, Some(me)) => {
                 if me.role < Role::Admin {
@@ -436,7 +363,11 @@ impl Hub {
                 if name == "general" {
                     return self.reply_err(id, "FORBIDDEN", "#general cannot be deleted.");
                 }
-                if self.db.lock().unwrap().delete_channel(&name).unwrap_or(false) {
+                if self.db.lock().unwrap().channel_exists(&name).unwrap_or(false) {
+                    self.e2e_channel_deleted(&name);
+                }
+                let deleted = self.db.lock().unwrap().delete_channel(&name).unwrap_or(false);
+                if deleted {
                     self.broadcast_channel(&name, &ServerMsg::Left { channel: name.clone() }, None);
                     for c in self.conns.lock().unwrap().values_mut() {
                         c.channels.remove(&name);
@@ -516,6 +447,7 @@ impl Hub {
                 let why = if reason.trim().is_empty() { String::new() } else { format!(" Reason: {}", reason.trim()) };
                 self.sign_out_user(&t.id, &format!("This account was banned by {}.{}", me.name, why), None);
                 self.broadcast_all(&ServerMsg::Notice { text: format!("{} was banned by {}.", t.name, me.name) }, None);
+                self.help_user(&t);
             }
 
             (ClientMsg::Unban { target }, Some(me)) => {
@@ -552,7 +484,9 @@ impl Hub {
                         return self.reply_err(id, "FORBIDDEN", "You are the only owner. Make someone else owner first.");
                     }
                 }
+                let left = self.e2e_leaving(&me);
                 let _ = self.db.lock().unwrap().delete_user(&me.id);
+                self.e2e_left(left);
                 self.sign_out_user(&me.id, "Your account and everything you wrote are deleted.", None);
                 return false;
             }
@@ -575,7 +509,7 @@ impl Hub {
         true
     }
 
-    fn muted_text(&self, me: &User) -> Option<String> {
+    pub(crate) fn muted_text(&self, me: &User) -> Option<String> {
         match self.db.lock().unwrap().sanction(&me.id, "mute").ok().flatten() {
             Some(Some(until)) => Some(format!("You are muted for {} more min.", ((until - now()) / 60).max(1))),
             Some(None) => Some("You are muted.".into()),

@@ -1,0 +1,15 @@
+[package]
+name = "nexus-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "What a Stark NEXUS app does with end-to-end encrypted conversations"
+
+[dependencies]
+nexus-e2e = { path = "../e2e" }
+nexus-proto = { path = "../proto" }
+anyhow = "1"
+base64 = "0.22"

@@ -1,11 +1,15 @@
 //! Stark NEXUS terminal client.
 //! Copyright 2026 Stark Mechanical Kernel (StarkMK). Apache License 2.0; see LICENSE and NOTICE.
 
+mod keys;
+
 use anyhow::{anyhow, bail, Context, Result};
 use clap::Parser;
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
 use futures_util::{SinkExt, StreamExt};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use nexus_client::{Client, Conversation as Talk, Device, Line as Said, Note};
 use nexus_proto::*;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -31,6 +35,9 @@ struct Cli {
     /// Forget the saved session for this server and sign in again.
     #[arg(long)]
     fresh: bool,
+    /// Protect this device's encryption keys with a passphrase instead of the computer's keychain (always so on Linux).
+    #[arg(long)]
+    key_passphrase: bool,
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -108,10 +115,70 @@ struct Session {
     server: String,
 }
 
+/// Text from the server, safe to print in a terminal.
+fn plain(s: &str) -> String { s.chars().filter(|c| !c.is_control()).collect() }
+
+fn ask(question: &str) -> Result<String> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s)?;
+    Ok(s.trim().to_string())
+}
+
+fn show_recovery(code: &str) -> Result<()> {
+    println!("\nYour recovery key:\n\n    {code}\n");
+    println!("Save it in your password manager. You need it to read messages on a new computer or phone.");
+    println!("Nobody can make a new one for you, not even the person who runs the server.");
+    ask("Press Enter when it is saved. ")?;
+    Ok(())
+}
+
+/// Opens this device's encryption keys, or makes them the first time.
+async fn open_keys(ws: &mut Ws, url: &str, cli: &Cli, user: &str) -> Result<Client> {
+    let place = keys::Place::new(&sessions_path().with_file_name("keys"), url, user)?;
+    if place.exists() {
+        return Ok(Client::new(Device::open(&place.file, place.key(false, cli.key_passphrase)?).context("opening this device's encryption keys")?));
+    }
+    send(ws, &ClientMsg::BackupGet).await?;
+    let backup = loop {
+        match recv(ws).await? {
+            ServerMsg::Backup { data } => break data,
+            ServerMsg::SignedOut { reason } => bail!("{}", plain(&reason)),
+            ServerMsg::Error { text, .. } => bail!("{}", plain(&text)),
+            _ => {}
+        }
+    };
+    let mut start_over = false;
+    if let Some(b) = backup {
+        println!("\nThis is a new device for {user}. Type the recovery key you saved when you made the account.");
+        println!("Lost it, and have no other device? Type: start over   (the others will see that your key changed)");
+        let b = B64.decode(b)?;
+        loop {
+            let code = ask("Recovery key: ")?;
+            if code.eq_ignore_ascii_case("start over") { start_over = true; break; }
+            if code.is_empty() { bail!("Stopped. Nothing was changed."); }
+            // Checked in memory first, so a typing mistake leaves nothing behind.
+            if let Err(e) = Device::check_recovery(user, &b, &code) { println!("{e}"); continue; }
+            let device = Device::recover(&place.file, place.key(true, cli.key_passphrase)?, user, &b, &code)?;
+            println!("This device is ready. Conversations appear when someone in them is online. Older messages stay on your other devices.");
+            return Ok(Client::new(device));
+        }
+    }
+    let device = Device::create(&place.file, place.key(true, cli.key_passphrase)?, user)?;
+    let (code, sealed) = device.backup()?;
+    send(ws, &ClientMsg::BackupPut { data: B64.encode(sealed) }).await?;
+    show_recovery(&code)?;
+    let mut c = Client::new(device);
+    c.start_over = start_over;
+    Ok(c)
+}
+
 /// Signs in before the full-screen interface starts (plain terminal, so passkeys can be typed hidden).
 async fn sign_in(ws: &mut Ws, url: &str, cli: &Cli) -> Result<Session> {
     let server = match recv(ws).await? {
-        ServerMsg::Hello { server, .. } => server,
+        ServerMsg::Hello { protocol, .. } if protocol != PROTOCOL_VERSION => bail!("This server doesn't offer end-to-end encryption, so this app won't use it."),
+        ServerMsg::Hello { server, .. } => plain(&server),
         other => bail!("unexpected first message: {other:?}"),
     };
     if let (Some(invite), Some(username)) = (&cli.invite, &cli.username) {
@@ -126,7 +193,7 @@ async fn sign_in(ws: &mut Ws, url: &str, cli: &Cli) -> Result<Session> {
                 std::io::stdin().read_line(&mut s)?;
                 Ok(Session { me, channels, server })
             }
-            ServerMsg::Error { text, .. } => bail!("{text}"),
+            ServerMsg::Error { text, .. } => bail!("{}", plain(&text)),
             other => bail!("unexpected answer: {other:?}"),
         };
     }
@@ -138,7 +205,7 @@ async fn sign_in(ws: &mut Ws, url: &str, cli: &Cli) -> Result<Session> {
                     save_session(url, Some(&token));
                     return Ok(Session { me, channels, server });
                 }
-                ServerMsg::SignedOut { reason } => bail!("{reason}"),
+                ServerMsg::SignedOut { reason } => bail!("{}", plain(&reason)),
                 _ => save_session(url, None),
             }
         }
@@ -151,7 +218,7 @@ async fn sign_in(ws: &mut Ws, url: &str, cli: &Cli) -> Result<Session> {
             save_session(url, Some(&token));
             Ok(Session { me, channels, server })
         }
-        ServerMsg::Error { text, .. } | ServerMsg::SignedOut { reason: text } => bail!("{text}"),
+        ServerMsg::Error { text, .. } | ServerMsg::SignedOut { reason: text } => bail!("{}", plain(&text)),
         other => bail!("unexpected answer: {other:?}"),
     }
 }
@@ -165,6 +232,13 @@ enum View {
 }
 
 impl View {
+    fn talk(&self, me: &str) -> Talk {
+        match self {
+            View::Channel(c) => Talk::Channel(c.clone()),
+            View::Dm(u) => Talk::direct(me, u),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             View::Channel(c) => format!("#{c}"),
@@ -174,7 +248,7 @@ impl View {
 }
 
 enum LogLine {
-    Msg { id: i64, ts: i64, from: String, role: Role, text: String },
+    Msg { ts: i64, from: String, text: String },
     Info(String),
     Bad(String),
 }
@@ -187,16 +261,26 @@ struct App {
     logs: HashMap<View, Vec<LogLine>>,
     unread: HashMap<View, usize>,
     online: HashMap<String, bool>,
+    roles: HashMap<String, Role>,
+    client: Client,
+    /// Asked once about messages that would be lost.
+    warned: bool,
     input: String,
     scroll: u16,
     quit: bool,
 }
 
 const HELP: &str = "Tab/Shift-Tab switch · PgUp/PgDn scroll · Ctrl-C quit
-/join #channel · /leave · /dm @user [text] · /search words · /who · /channels · /older
+/join #channel · /leave · /dm @user [text] · /search words · /who · /channels
 /invite [member|moderator|admin] · /invites · /revoke ID · /kick @u [why] · /mute @u [min]
 /unmute @u · /ban @u [why] · /unban @u · /role @u rank · /block @u · /unblock @u
-/create #name [description] · /delete #name · /logout";
+/create #name [description] · /delete #name · /logout
+Security: /verify @u compare safety numbers · /verified @u they match · /accept @u accept a new key
+/devices your devices · /forget ID remove a lost one · /recovery new recovery key · /deleteaccount yourname";
+
+fn nexus_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
 
 fn hhmm(ts: i64) -> String {
     let secs = ts.rem_euclid(86400);
@@ -213,11 +297,55 @@ fn role_color(r: Role) -> Color {
 }
 
 impl App {
+    fn new(server: String, me: Me, client: Client) -> App {
+        App { server, me, views: vec![], current: 0, logs: HashMap::new(), unread: HashMap::new(), online: HashMap::new(), roles: HashMap::new(), client, warned: false, input: String::new(), scroll: 0, quit: false }
+    }
+
+    fn view_of(&self, t: &Talk) -> View {
+        match t {
+            Talk::Channel(c) => View::Channel(c.clone()),
+            Talk::Direct(a, b) => View::Dm(if a.eq_ignore_ascii_case(&self.me.username) { b.clone() } else { a.clone() }),
+        }
+    }
+
+    fn said(l: Said) -> LogLine { LogLine::Msg { ts: l.sent as i64, from: l.from, text: l.text } }
+
+    /// What is kept on this device, the first time a conversation is shown.
+    fn load(&mut self, v: &View) {
+        if !self.logs.contains_key(v) {
+            let old = self.client.device.history(&v.talk(&self.me.username)).into_iter().map(Self::said).collect();
+            self.logs.insert(v.clone(), old);
+        }
+    }
+
+    /// Shows what the encryption has to say.
+    fn notes(&mut self) {
+        for n in std::mem::take(&mut self.client.notes) {
+            let (to, line) = match n {
+                Note::Line { to, line } => {
+                    let v = self.view_of(&to);
+                    // The line is already in the history that is loaded the first time.
+                    if self.logs.contains_key(&v) { self.push(v, Self::said(line)); } else { self.load(&v); self.count(&v); }
+                    continue;
+                }
+                Note::Info { to, text } => (to, LogLine::Info(text)),
+                Note::Bad { to, text } => (to, LogLine::Bad(text)),
+            };
+            match to { Some(t) => { let v = self.view_of(&t); self.push(v, line) } None => self.here(line) }
+        }
+    }
+
+    fn count(&mut self, v: &View) {
+        if !self.views.contains(v) { self.views.push(v.clone()); }
+        if self.view() != Some(v) { *self.unread.entry(v.clone()).or_default() += 1; }
+    }
+
     fn view(&self) -> Option<&View> {
         self.views.get(self.current)
     }
 
     fn push(&mut self, v: View, line: LogLine) {
+        self.load(&v);
         if !self.views.contains(&v) {
             self.views.push(v.clone());
         }
@@ -237,63 +365,38 @@ impl App {
             self.views.push(v.clone());
         }
         self.current = self.views.iter().position(|x| *x == v).unwrap_or(0);
+        self.load(&v);
         self.unread.remove(&v);
         self.scroll = 0;
     }
 
     fn on_server(&mut self, m: ServerMsg) {
+        let ours = self.client.on_server(&m);
+        self.notes();
+        if ours { return; }
         match m {
-            ServerMsg::History { channel, joined, messages } => {
-                let v = View::Channel(channel);
-                let lines: Vec<LogLine> = messages.into_iter().map(|m| LogLine::Msg { id: m.id, ts: m.ts, from: m.from, role: m.role, text: m.text }).collect();
-                if joined {
-                    self.logs.insert(v.clone(), lines);
-                    self.open(v);
-                } else {
-                    let mut older = lines;
-                    if older.is_empty() {
-                        older.push(LogLine::Info("No older messages.".into()));
-                    }
-                    let rest = self.logs.remove(&v).unwrap_or_default();
-                    older.extend(rest);
-                    self.logs.insert(v, older);
+            ServerMsg::History { channel, joined, .. } => {
+                if joined && valid_channel(&channel) {
+                    self.open(View::Channel(channel.clone()));
+                    self.client.enter(&Talk::Channel(channel));
+                    self.notes();
                 }
             }
-            ServerMsg::Msg { message: m } => self.push(View::Channel(m.channel.clone()), LogLine::Msg { id: m.id, ts: m.ts, from: m.from, role: m.role, text: m.text }),
             ServerMsg::System { channel, text } => self.push(View::Channel(channel), LogLine::Info(text)),
             ServerMsg::Left { channel } => {
                 let v = View::Channel(channel);
                 self.views.retain(|x| *x != v);
                 self.current = self.current.min(self.views.len().saturating_sub(1));
             }
-            ServerMsg::Dm { message: m } => {
-                let other = if m.from == self.me.username { m.to.clone() } else { m.from.clone() };
-                self.push(View::Dm(other), LogLine::Msg { id: m.id, ts: m.ts, from: m.from, role: Role::Member, text: m.text });
-            }
-            ServerMsg::DmHistory { with, messages } => {
-                let v = View::Dm(with);
-                let mut lines: Vec<LogLine> = messages.into_iter().map(|m| LogLine::Msg { id: m.id, ts: m.ts, from: m.from, role: Role::Member, text: m.text }).collect();
-                // Keep anything newer that arrived meanwhile (ids above the page we got).
-                let newest = lines.iter().filter_map(|l| if let LogLine::Msg { id, .. } = l { Some(*id) } else { None }).max().unwrap_or(0);
-                let oldest = lines.iter().filter_map(|l| if let LogLine::Msg { id, .. } = l { Some(*id) } else { None }).min().unwrap_or(i64::MAX);
-                let existing = self.logs.remove(&v).unwrap_or_default();
-                let (before, after): (Vec<LogLine>, Vec<LogLine>) = existing.into_iter().partition(|l| matches!(l, LogLine::Msg { id, .. } if *id < oldest));
-                let mut merged = before;
-                merged.append(&mut lines);
-                merged.extend(after.into_iter().filter(|l| !matches!(l, LogLine::Msg { id, .. } if *id <= newest && *id >= oldest)));
-                self.logs.insert(v, merged);
-            }
-            ServerMsg::DmList { conversations } => {
-                for c in conversations {
-                    let v = View::Dm(c.with);
-                    if !self.views.contains(&v) {
-                        self.views.push(v);
-                    }
-                }
+            ServerMsg::DeviceList { items } => {
+                let day = |t: i64| (nexus_now() - t).max(0) / 86400;
+                let text = items.iter().map(|d| format!("{}  used {} day(s) ago{}", d.device, day(d.seen), if d.this { "  ← this one" } else { "" })).collect::<Vec<_>>().join("\n");
+                self.here(LogLine::Info(format!("Your devices:\n{text}\nRemove a lost one with /forget ID.")));
             }
             ServerMsg::Users { items } => {
                 for u in &items {
-                    self.online.insert(u.username.clone(), u.online);
+                    self.online.insert(u.username.to_ascii_lowercase(), u.online);
+                    self.roles.insert(u.username.to_ascii_lowercase(), u.role);
                 }
                 let text = items.iter().map(|u| format!("{} {} ({})", if u.online { "●" } else { "○" }, u.username, u.role.name())).collect::<Vec<_>>().join("\n");
                 self.here(LogLine::Info(text));
@@ -302,19 +405,13 @@ impl App {
                 let text = items.iter().map(|c| format!("{} #{} — {}", if c.joined { "✓" } else { " " }, c.name, c.description)).collect::<Vec<_>>().join("\n");
                 self.here(LogLine::Info(format!("Channels:\n{text}")));
             }
-            ServerMsg::SearchResults { query, messages, .. } => {
-                self.here(LogLine::Info(format!("Search \"{query}\": {} found", messages.len())));
-                for m in messages {
-                    self.here(LogLine::Msg { id: m.id, ts: m.ts, from: m.from, role: m.role, text: m.text });
-                }
-            }
             ServerMsg::InviteCreated { id, code, role, .. } => self.here(LogLine::Info(format!("Invite {id} for a {} (works once, 7 days):\n{code}", role.name()))),
             ServerMsg::Invites { items } => {
                 let text = if items.is_empty() { "No open invites.".to_string() } else { items.iter().map(|i| format!("{}  {}  by {}", i.id, i.role.name(), i.created_by)).collect::<Vec<_>>().join("\n") };
                 self.here(LogLine::Info(text));
             }
             ServerMsg::Presence { username, online } => {
-                self.online.insert(username, online);
+                self.online.insert(username.to_ascii_lowercase(), online);
             }
             ServerMsg::Whoami { me } => self.here(LogLine::Info(format!("{} — {}", me.username, me.role.name()))),
             ServerMsg::Notice { text } | ServerMsg::Ok { text } => self.here(LogLine::Info(text)),
@@ -323,7 +420,40 @@ impl App {
                 self.here(LogLine::Bad(reason));
                 self.quit = true;
             }
-            ServerMsg::Pong | ServerMsg::Hello { .. } | ServerMsg::Registered { .. } | ServerMsg::AuthOk { .. } => {}
+            // Everything else belongs to the encryption, or is readable text from the server, which is never shown as a message.
+            _ => {}
+        }
+    }
+
+    fn say(&mut self, v: &View, text: &str) {
+        self.client.say(&v.talk(&self.me.username), text);
+        self.notes();
+    }
+
+    fn security(&mut self, cmd: &str, who: &str) -> Vec<ClientMsg> {
+        let u = clean_user(who);
+        let r: Result<String> = match cmd {
+            "verify" => self.client.device.safety_number(&u).map(|n| format!("Safety number with {u}:\n{n}\nAsk {u} to type /verify @{} and compare, in person or by phone. If they are the same, type /verified @{u}.", self.me.username)),
+            "verified" => self.client.device.mark_verified(&u).map(|_| format!("{u} is verified on this device.")),
+            "accept" => self.client.accept(&u).map(|_| String::new()),
+            _ => self.client.device.backup().map(|(code, sealed)| {
+                self.client.out.push(ClientMsg::BackupPut { data: B64.encode(sealed) });
+                format!("Your new recovery key. The old one stops working. Save this one in your password manager:\n{code}")
+            }),
+        };
+        self.notes();
+        match r { Ok(t) if t.is_empty() => {} Ok(t) => self.here(LogLine::Info(t)), Err(e) => self.here(LogLine::Bad(e.to_string())) }
+        vec![]
+    }
+
+    /// Asks once before closing if something isn't sent.
+    fn leave(&mut self) {
+        let n = self.client.unsent();
+        if n > 0 && !self.warned {
+            self.warned = true;
+            self.here(LogLine::Bad(format!("{n} message(s) are not sent yet and will be lost. Quit again if that is fine.")));
+        } else {
+            self.quit = true;
         }
     }
 
@@ -335,11 +465,8 @@ impl App {
             return vec![];
         }
         if !line.starts_with('/') {
-            return match self.view().cloned() {
-                Some(View::Channel(c)) => vec![ClientMsg::Msg { channel: c, text: line.into() }],
-                Some(View::Dm(u)) => vec![ClientMsg::Dm { to: u, text: line.into() }],
-                None => vec![],
-            };
+            if let Some(v) = self.view().cloned() { self.say(&v, line); }
+            return vec![];
         }
         let mut parts = line[1..].split_whitespace();
         let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
@@ -356,28 +483,33 @@ impl App {
                 vec![]
             }
             "quit" | "q" => {
-                self.quit = true;
+                self.leave();
                 vec![]
             }
             "join" | "j" => vec![ClientMsg::Join { channel: a0 }],
             "leave" => vec![ClientMsg::Leave { channel: if a0.is_empty() { here } else { a0 } }],
             "dm" | "msg" => {
-                let user = clean_user(&a0);
-                if user.is_empty() {
+                let user = clean_user(&a0).to_ascii_lowercase();
+                if !valid_username(&user) || user.eq_ignore_ascii_case(&self.me.username) {
+                    self.here(LogLine::Bad("Use /dm @someone else".into()));
                     return vec![];
                 }
-                self.open(View::Dm(user.clone()));
-                let mut out = vec![ClientMsg::DmHistory { with: user.clone(), before: None }];
-                if !rest.is_empty() {
-                    out.push(ClientMsg::Dm { to: user, text: rest });
-                }
-                out
+                let v = View::Dm(user);
+                self.open(v.clone());
+                if !rest.is_empty() { self.say(&v, &rest); }
+                vec![]
             }
-            "older" => match self.view().cloned() {
-                Some(View::Dm(u)) => vec![ClientMsg::DmHistory { with: u, before: self.oldest_id() }],
-                _ => vec![ClientMsg::History { channel: here, before: self.oldest_id() }],
-            },
-            "search" => vec![ClientMsg::Search { channel: here, query: args.join(" ") }],
+            "search" => {
+                let q = args.join(" ").to_lowercase();
+                let Some(v) = self.view().cloned().filter(|_| q.len() > 1) else { return vec![] };
+                let found: Vec<Said> = self.client.device.history(&v.talk(&self.me.username)).into_iter().filter(|l| l.text.to_lowercase().contains(&q)).collect();
+                self.here(LogLine::Info(format!("Search \"{q}\" on this device: {} found", found.len())));
+                for l in found { self.here(Self::said(l)); }
+                vec![]
+            }
+            "verify" | "verified" | "accept" | "recovery" => self.security(&cmd, &a0),
+            "devices" => vec![ClientMsg::Devices],
+            "forget" => vec![ClientMsg::DeviceRemove { device: a0 }],
             "who" | "users" => vec![ClientMsg::Users],
             "channels" | "list" => vec![ClientMsg::Channels],
             "whoami" => vec![ClientMsg::Whoami],
@@ -400,18 +532,13 @@ impl App {
             "unblock" => vec![ClientMsg::Unblock { target: a0 }],
             "create" => vec![ClientMsg::CreateChannel { name: a0, description: rest }],
             "delete" => vec![ClientMsg::DeleteChannel { name: a0 }],
+            "deleteaccount" => vec![ClientMsg::DeleteAccount { confirm: a0 }],
             "logout" => vec![ClientMsg::Logout],
             _ => {
                 self.here(LogLine::Bad("Unknown command. Type /help.".into()));
                 vec![]
             }
         }
-    }
-
-    /// Id of the oldest message loaded in the current view (for /older).
-    fn oldest_id(&self) -> Option<i64> {
-        let log = self.logs.get(self.view()?)?;
-        log.iter().filter_map(|l| if let LogLine::Msg { id, .. } = l { Some(*id) } else { None }).filter(|id| *id > 0).min()
     }
 
     fn draw(&self, f: &mut Frame) {
@@ -443,13 +570,14 @@ impl App {
             .map(|log| {
                 log.iter()
                     .flat_map(|l| match l {
-                        LogLine::Msg { ts, from, role, text, .. } => {
+                        LogLine::Msg { ts, from, text } => {
+                            let role = self.roles.get(&from.to_ascii_lowercase()).copied().unwrap_or(Role::Member);
                             let mut out = Vec::new();
                             for (i, part) in text.split('\n').enumerate() {
                                 if i == 0 {
                                     out.push(Line::from(vec![
                                         Span::styled(format!("{} ", hhmm(*ts)), Style::default().fg(Color::DarkGray)),
-                                        Span::styled(format!("{from} "), Style::default().fg(role_color(*role)).add_modifier(Modifier::BOLD)),
+                                        Span::styled(format!("{from} "), Style::default().fg(role_color(role)).add_modifier(Modifier::BOLD)),
                                         Span::raw(part.to_string()),
                                     ]));
                                 } else {
@@ -469,7 +597,11 @@ impl App {
         let bottom = total.saturating_sub(self.scroll as usize);
         let start = bottom.saturating_sub(height);
         let shown: Vec<Line> = lines.into_iter().skip(start).take(bottom - start).collect();
-        let title = format!(" {} — {} ({}) ", self.view().map(|v| v.label()).unwrap_or_default(), self.me.username, self.me.role.name());
+        let safe = match self.view() {
+            Some(View::Dm(u)) if self.client.device.contacts().any(|t| t.user.eq_ignore_ascii_case(u) && t.verified && t.offered.is_none()) => "end-to-end encrypted, verified",
+            _ => "end-to-end encrypted",
+        };
+        let title = format!(" {} — {} ({}) — {safe} ", self.view().map(|v| v.label()).unwrap_or_default(), self.me.username, self.me.role.name());
         f.render_widget(Paragraph::new(shown).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title(title)), rows[0]);
         f.render_widget(Paragraph::new(self.input.as_str()).block(Block::default().borders(Borders::ALL).title(" message — /help ")), rows[1]);
         let cursor_x = rows[1].x + 1 + self.input.chars().count().min(rows[1].width.saturating_sub(3) as usize) as u16;
@@ -481,7 +613,7 @@ impl App {
             return vec![];
         }
         match (k.code, k.modifiers) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.quit = true,
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) | (KeyCode::Char('d'), KeyModifiers::CONTROL) => self.leave(),
             (KeyCode::Enter, _) => return self.submit(),
             (KeyCode::Backspace, _) => {
                 self.input.pop();
@@ -507,24 +639,18 @@ impl App {
     }
 }
 
-async fn run_app(terminal: &mut DefaultTerminal, ws: Ws, session: Session) -> Result<()> {
+async fn run_app(terminal: &mut DefaultTerminal, ws: Ws, session: Session, client: Client) -> Result<()> {
     let (mut sink, mut stream) = ws.split();
-    let mut app = App {
-        server: session.server,
-        me: session.me,
-        views: vec![],
-        current: 0,
-        logs: HashMap::new(),
-        unread: HashMap::new(),
-        online: HashMap::new(),
-        input: String::new(),
-        scroll: 0,
-        quit: false,
-    };
+    let mut app = App::new(session.server, session.me, client);
+    app.client.hello();
+    for t in app.client.device.conversations() {
+        if let v @ View::Dm(_) = app.view_of(&t) { app.views.push(v); }
+    }
     let joined: Vec<String> = session.channels.iter().filter(|c| c.joined).map(|c| c.name.clone()).collect();
-    let mut first = vec![ClientMsg::Users, ClientMsg::DmList];
+    let mut first = std::mem::take(&mut app.client.out);
+    first.push(ClientMsg::Users);
     if joined.is_empty() {
-        first.insert(0, ClientMsg::Join { channel: "general".into() });
+        first.push(ClientMsg::Join { channel: "general".into() });
     } else {
         first.extend(joined.into_iter().map(|c| ClientMsg::Join { channel: c }));
     }
@@ -558,6 +684,7 @@ async fn run_app(terminal: &mut DefaultTerminal, ws: Ws, session: Session) -> Re
             },
             _ = ping.tick() => outgoing.push(ClientMsg::Ping),
         }
+        outgoing.append(&mut app.client.out);
         for m in outgoing {
             if matches!(m, ClientMsg::Logout) {
                 app.quit = true;
@@ -581,9 +708,16 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
     };
+    let client = match open_keys(&mut ws, &url, &cli, &session.me.username).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+    };
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
-    let result = run_app(&mut terminal, ws, session).await;
+    let result = run_app(&mut terminal, ws, session, client).await;
     let _ = execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
     ratatui::restore();
     let _ = terminal::disable_raw_mode();
@@ -612,24 +746,30 @@ mod tests {
 
     #[test]
     fn commands() {
-        let mut app = App {
-            server: "t".into(),
-            me: Me { username: "ada".into(), role: Role::Owner, since: 0 },
-            views: vec![View::Channel("general".into())],
-            current: 0,
-            logs: HashMap::new(),
-            unread: HashMap::new(),
-            online: HashMap::new(),
-            input: "hello".into(),
-            scroll: 0,
-            quit: false,
-        };
-        assert!(matches!(app.submit().as_slice(), [ClientMsg::Msg { channel, .. }] if channel == "general"));
-        app.input = "/dm @bob hi there".into();
-        let out = app.submit();
-        assert!(matches!(&out[1], ClientMsg::Dm { to, text } if to == "bob" && text == "hi there"));
+        let dir = std::env::temp_dir().join(format!("nexus-tui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let client = Client::new(Device::create(&dir.join("ada.keys"), [5; 32], "ada").unwrap());
+        let mut app = App::new("t".into(), Me { username: "ada".into(), role: Role::Owner, since: 0 }, client);
+        app.views.push(View::Channel("general".into()));
+        app.input = "hello".into();
+        assert!(app.submit().is_empty(), "text never leaves as readable text");
+        assert_eq!(app.client.unsent(), 1);
+        app.input = "/dm @Bob hi there".into();
+        assert!(app.submit().is_empty());
         assert_eq!(app.view(), Some(&View::Dm("bob".into())));
+        assert!(!serde_json::to_string(&app.client.out).unwrap().contains("hi there"));
+        app.input = "/quit".into();
+        app.submit();
+        assert!(!app.quit, "asks first when something isn't sent");
+        // A server that sends readable text gets a warning, not a message.
+        app.on_server(ServerMsg::Dm { message: DirectMessage { id: 1, from: "bob".into(), to: "ada".into(), text: "fake".into(), ts: 0 } });
+        let shown = |a: &App, t: &str| a.logs.values().flatten().any(|l| matches!(l, LogLine::Msg { text, .. } | LogLine::Info(text) | LogLine::Bad(text) if text.contains(t)));
+        assert!(!shown(&app, "fake") && shown(&app, "unencrypted"));
+        app.input = "/verify @bob".into();
+        app.submit();
+        assert!(shown(&app, "no keys from bob yet"));
         app.input = "/role @bob moderator".into();
         assert!(matches!(app.submit().as_slice(), [ClientMsg::SetRole { role: Role::Moderator, .. }]));
+        std::fs::remove_dir_all(dir).ok();
     }
 }

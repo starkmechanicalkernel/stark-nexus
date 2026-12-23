@@ -3,13 +3,12 @@
 
 use crate::crypto::{self, Vault};
 use anyhow::{bail, Result};
-use nexus_proto::{ChannelInfo, Conversation, DirectMessage, InviteInfo, Message, Role};
+use nexus_proto::{ChannelInfo, InviteInfo, Role};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
 pub const SESSION_TTL: i64 = 30 * 86400;
 pub const INVITE_TTL: i64 = 7 * 86400;
-pub const HISTORY_PAGE: i64 = 50;
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -92,8 +91,8 @@ pub struct NewAccount {
 }
 
 pub struct Db {
-    conn: Connection,
-    vault: Vault,
+    pub(crate) conn: Connection,
+    pub(crate) vault: Vault,
 }
 
 impl Db {
@@ -104,6 +103,7 @@ impl Db {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::relay::SCHEMA)?;
         let salt = crypto::random_bytes(16);
         conn.execute("INSERT INTO meta (k, v) VALUES ('salt', ?1)", params![salt])?;
         let vault = Vault::derive(passphrase, &salt, key_file)?;
@@ -122,6 +122,7 @@ impl Db {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA)?;
+        conn.execute_batch(crate::relay::SCHEMA)?;
         let salt: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k = 'salt'", [], |r| r.get(0))?;
         let check: Vec<u8> = conn.query_row("SELECT v FROM meta WHERE k = 'check'", [], |r| r.get(0))?;
         let vault = Vault::derive(passphrase, &salt, key_file)?;
@@ -352,93 +353,6 @@ impl Db {
         Ok(out)
     }
 
-    pub fn store_message(&self, channel: &str, user: &User, text: &str) -> Result<Message> {
-        let ts = now();
-        self.conn.execute(
-            "INSERT INTO messages (channel, user_id, text_e, ts) VALUES (?1, ?2, ?3, ?4)",
-            params![channel, user.id, self.vault.seal(text), ts],
-        )?;
-        Ok(Message { id: self.conn.last_insert_rowid(), channel: channel.into(), from: user.name.clone(), role: user.role, text: text.into(), ts })
-    }
-
-    /// Up to one page of messages, oldest first, before message `before` when given.
-    pub fn history(&self, channel: &str, before: Option<i64>) -> Result<Vec<Message>> {
-        self.messages(channel, before.unwrap_or(i64::MAX), HISTORY_PAGE)
-    }
-
-    fn messages(&self, channel: &str, before: i64, limit: i64) -> Result<Vec<Message>> {
-        let mut st = self.conn.prepare(
-            "SELECT m.id, m.text_e, m.ts, u.name_e, u.role FROM messages m JOIN users u ON u.user_id = m.user_id
-             WHERE m.channel = ?1 AND m.id < ?2 ORDER BY m.id DESC LIMIT ?3",
-        )?;
-        let rows = st.query_map(params![channel, before, limit], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, Vec<u8>>(3)?, r.get::<_, i64>(4)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, te, ts, ne, role) = row?;
-            out.push(Message { id, channel: channel.into(), from: self.vault.open(&ne)?, role: Role::from_i64(role), text: self.vault.open(&te)?, ts });
-        }
-        out.reverse();
-        Ok(out)
-    }
-
-    /// Text search in the most recent 5000 messages of a channel (messages are encrypted, so the
-    /// search decrypts them in memory; nothing is indexed in the clear).
-    pub fn search(&self, channel: &str, query: &str) -> Result<Vec<Message>> {
-        let q = query.to_lowercase();
-        let mut hits: Vec<Message> = self.messages(channel, i64::MAX, 5000)?.into_iter().filter(|m| m.text.to_lowercase().contains(&q)).collect();
-        let skip = hits.len().saturating_sub(50);
-        Ok(hits.split_off(skip))
-    }
-
-    // ── direct messages ──────────────────────────────────────────────────────
-
-    pub fn store_dm(&self, from: &User, to: &User, text: &str) -> Result<DirectMessage> {
-        let ts = now();
-        self.conn.execute(
-            "INSERT INTO dms (from_id, to_id, text_e, ts) VALUES (?1, ?2, ?3, ?4)",
-            params![from.id, to.id, self.vault.seal(text), ts],
-        )?;
-        Ok(DirectMessage { id: self.conn.last_insert_rowid(), from: from.name.clone(), to: to.name.clone(), text: text.into(), ts })
-    }
-
-    pub fn dm_history(&self, me: &User, other: &User, before: Option<i64>) -> Result<Vec<DirectMessage>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, from_id, text_e, ts FROM dms WHERE ((from_id = ?1 AND to_id = ?2) OR (from_id = ?2 AND to_id = ?1)) AND id < ?3
-             ORDER BY id DESC LIMIT ?4",
-        )?;
-        let rows = st.query_map(params![me.id, other.id, before.unwrap_or(i64::MAX), HISTORY_PAGE], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, from_id, te, ts) = row?;
-            let (from, to) = if from_id == me.id { (&me.name, &other.name) } else { (&other.name, &me.name) };
-            out.push(DirectMessage { id, from: from.clone(), to: to.clone(), text: self.vault.open(&te)?, ts });
-        }
-        out.reverse();
-        Ok(out)
-    }
-
-    pub fn dm_list(&self, me: &User) -> Result<Vec<Conversation>> {
-        let mut st = self.conn.prepare(
-            "SELECT CASE WHEN from_id = ?1 THEN to_id ELSE from_id END AS other, MAX(id) FROM dms
-             WHERE from_id = ?1 OR to_id = ?1 GROUP BY other ORDER BY MAX(id) DESC",
-        )?;
-        let rows = st.query_map(params![me.id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (other, last) = row?;
-            let Some(u) = self.user_by_id(&other)? else { continue };
-            let (te, ts): (Vec<u8>, i64) = self.conn.query_row("SELECT text_e, ts FROM dms WHERE id = ?1", params![last], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            out.push(Conversation { with: u.name, last_text: self.vault.open(&te)?, last_ts: ts });
-        }
-        Ok(out)
-    }
-
-    // ── moderation ───────────────────────────────────────────────────────────
-
     pub fn set_sanction(&self, user_id: &str, kind: &str, until: Option<i64>) -> Result<()> {
         self.conn.execute(
             "INSERT INTO sanctions (user_id, kind, until) VALUES (?1, ?2, ?3) ON CONFLICT(user_id, kind) DO UPDATE SET until = excluded.until",
@@ -503,17 +417,10 @@ mod tests {
         assert!(db.user_by_passkey("NX-AAAAAAAA-BBBB").unwrap().is_none());
         let tok = db.create_session(&ada.user.id).unwrap();
         assert_eq!(db.user_by_session(&tok).unwrap().unwrap().name, "Ada");
-        let m = db.store_message("general", &ada.user, "hello world").unwrap();
-        assert_eq!(db.history("general", None).unwrap()[0].id, m.id);
-        assert_eq!(db.search("general", "WORLD").unwrap().len(), 1);
         let bob = db.create_user("bob", Role::Member).unwrap();
-        db.store_dm(&ada.user, &bob.user, "hi bob").unwrap();
-        assert_eq!(db.dm_history(&bob.user, &ada.user, None).unwrap()[0].from, "Ada");
-        assert_eq!(db.dm_list(&bob.user).unwrap()[0].with, "Ada");
         db.set_sanction(&bob.user.id, "mute", Some(now() - 1)).unwrap();
         assert_eq!(db.sanction(&bob.user.id, "mute").unwrap(), None, "expired mutes lift");
         db.delete_user(&bob.user.id).unwrap();
-        assert!(db.dm_list(&ada.user).unwrap().is_empty(), "deleting an account deletes its messages");
         drop(db);
         assert!(Db::open(&dir.join("nexus.db"), b"0123456789abcdef0123456789abcdef", "wrong").is_err());
         assert!(Db::open(&dir.join("nexus.db"), b"0123456789abcdef0123456789abcdef", "pass phrase").is_ok());

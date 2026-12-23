@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["proto", "server", "tui"]
+members = ["e2e", "proto", "server", "tui", "client"]
 
 [workspace.package]
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["Stark Mechanical Kernel (StarkMK) <https://starkmk.com>"]

@@ -1,0 +1,24 @@
+[package]
+name = "nexus-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "End-to-end encryption for Stark NEXUS (MLS, RFC 9420, with a post-quantum hybrid key exchange)"
+
+[dependencies]
+# Exact versions: cryptography is only updated on purpose. rc.4 is used because 0.9 depends on libcrux versions with known flaws.
+openmls = { version = "=0.10.0-rc.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_libcrux_crypto = { version = "=0.5.0-rc.4", features = ["draft-ietf-mls-pq-ciphersuites"] }
+openmls_memory_storage = "=0.7.0-rc.4"
+openmls_basic_credential = "=0.7.0-rc.4"
+openmls_traits = "=0.7.0-rc.4"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+sha2 = "0.10"
+hkdf = "0.12"
+zeroize = "1"

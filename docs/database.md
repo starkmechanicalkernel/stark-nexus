@@ -7,10 +7,6 @@ Stark NEXUS keeps everything in one **SQLite** file, `nexus.db`, in the server's
 ```mermaid
 erDiagram
     USERS ||--o{ SESSIONS : "signs in with"
-    USERS ||--o{ MESSAGES : writes
-    CHANNELS ||--o{ MESSAGES : contains
-    USERS ||--o{ DMS : "sends (from_id)"
-    USERS ||--o{ DMS : "receives (to_id)"
     USERS ||--o{ SANCTIONS : "can have"
     USERS ||--o{ BLOCKS : "blocks (blocker)"
     USERS ||--o{ BLOCKS : "is blocked (blocked)"
@@ -45,20 +41,6 @@ erDiagram
         blob desc_e "description, encrypted"
         int created "unix time"
     }
-    MESSAGES {
-        int id PK "auto-increment"
-        text channel FK
-        text user_id FK
-        blob text_e "message, encrypted"
-        int ts "unix time"
-    }
-    DMS {
-        int id PK "auto-increment"
-        text from_id FK
-        text to_id FK
-        blob text_e "message, encrypted"
-        int ts "unix time"
-    }
     SANCTIONS {
         text user_id PK,FK
         text kind PK "mute or ban"
@@ -74,8 +56,6 @@ erDiagram
     }
 ```
 
-The same diagram as an image: [database.png](images/database.png).
-
 ## Tables
 
 | Table | What it holds | Notes |
@@ -84,20 +64,23 @@ The same diagram as an image: [database.png](images/database.png).
 | `sessions` | Signed-in sessions | Only a SHA-256 hash of each token is stored. Signing in elsewhere removes the account's other sessions |
 | `invites` | One-time invite codes | Only a hash of the code is stored. `used_at` is set the moment it is used, so it works once |
 | `channels` | Channels such as `#general` | The name is in the clear (it is needed for lookup); the description is encrypted |
-| `messages` | Channel messages | Encrypted text, indexed by channel for fast history |
-| `dms` | Direct messages | Encrypted text, indexed by sender and receiver |
+| `e2e_…` | Devices, public keys, conversations and sealed messages on their way | See [end-to-end encryption](end-to-end-encryption.md#what-the-server-stores). The server can't open the messages |
 | `sanctions` | Active mutes and bans | One per kind per user; expired mutes are removed automatically |
 | `blocks` | Who blocked whom | Stops direct messages from reaching the person who blocked |
 | `meta` | Server settings | The random salt for the encryption key, and an encrypted check value used to confirm the passphrase at start-up |
 
 ## Deleting
 
-Every table that points at `users` uses **`ON DELETE CASCADE`**: deleting an account deletes its sessions, messages, direct messages, mutes, bans and blocks in the same step. Deleting a channel deletes its messages.
+Every table that points at `users` uses **`ON DELETE CASCADE`**: deleting an account deletes its sessions, devices, waiting messages, mutes, bans and blocks in the same step. What others have already received stays on their devices.
+
+## Coming from version 1
+
+Version 1 kept readable-to-the-server messages in `messages` and `dms`. Version 2 doesn't show or use them, and leaves them in the file, encrypted at rest as before. When nobody needs them: stop the server, make a backup, and run `sqlite3 nexus.db "DELETE FROM messages; DELETE FROM dms; VACUUM;"`.
 
 ## What is readable on disk
 
 | Readable without the passphrase and key file | Encrypted or hashed |
 |---|---|
-| Ids, ranks, timestamps, channel names, who wrote which message and when | Usernames, message text, direct messages, channel descriptions, passkeys, session tokens, invite codes |
+| Ids, ranks, timestamps, channel names, which channels an account id follows, and which device ids share a conversation | Usernames, messages, names of private conversations, channel descriptions, passkeys, session tokens, invite codes |
 
-See [How your data is protected](../README.md#how-your-data-is-protected) and the plan for [end-to-end encryption](end-to-end-encryption.md).
+See [How your data is protected](../README.md#how-your-data-is-protected) and [end-to-end encryption](end-to-end-encryption.md).

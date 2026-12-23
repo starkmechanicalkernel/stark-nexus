@@ -2,14 +2,15 @@
 
 **Private messaging you host yourself — for you and your friends.**
 
-Stark NEXUS is a small chat server and two apps (web and terminal) that you run on your own machine: a home server, a Raspberry Pi, or a small cloud server. Nobody else is in the middle. There is no company reading along, no ads, no tracking and no phone-home.
+Stark NEXUS is a small chat server and a terminal app that you run on your own machine: a home server, a Raspberry Pi, or a small cloud server. Nobody else is in the middle. There is no company reading along, no ads, no tracking and no phone-home.
 
+- **End-to-end encrypted.** Only the people in a conversation can read it, not even the person who runs the server. It uses MLS (RFC 9420) with keys that are also made to withstand quantum computers. [How it works](docs/end-to-end-encryption.md). No outside company has checked it yet.
 - **Invitation only.** Nobody can sign up without a one-time invite code from someone already inside.
 - **Passkey accounts.** Each account gets one passkey, shown once. No passwords to leak and no "forgot password" to trick.
-- **Encrypted at rest.** Messages and usernames are encrypted on disk (AES-256-GCM). The key comes from a passphrase only you know plus a key file, so a stolen disk is unreadable.
-- **Channels and direct messages,** with history, search, presence and blocking.
+- **Encrypted at rest.** Usernames and everything else that is waiting on the server are encrypted once more on disk (AES-256-GCM). The key comes from a passphrase only you know plus a key file, so a stolen disk is unreadable.
+- **Channels and direct messages,** with search, presence and blocking. The history is kept on your own devices.
 - **Ranks for running it:** member, moderator, admin and owner. Each rank can act only on ranks below it.
-- **One small program.** The server is a single Rust binary with the web app built in. No database server and no dependencies to install.
+- **One small program.** The server is a single Rust binary. No database server and no dependencies to install.
 
 Made by [Stark Mechanical Kernel (StarkMK)](https://starkmk.com). Free and open source under the Apache License 2.0. You must credit StarkMK; see [Credit and licence](#credit-and-licence).
 
@@ -42,13 +43,13 @@ The installer downloads the latest [release](https://github.com/starkmechanicalk
 | Program | What it is |
 |---|---|
 | `nexus` | The terminal app |
-| `nexus-server` | The server, with the web app built in |
+| `nexus-server` | The server |
 
 **Windows:** download the `.zip` from the [releases page](https://github.com/starkmechanicalkernel/stark-nexus/releases), unpack it and run `nexus.exe` in Windows Terminal or PowerShell.
 
 <details><summary>Build it yourself instead</summary>
 
-You need [Rust](https://www.rust-lang.org/tools/install) 1.80 or newer.
+You need [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer.
 
 ```sh
 git clone https://github.com/starkmechanicalkernel/stark-nexus.git
@@ -74,9 +75,16 @@ Owner invite (use it once to create your own account):
 nexus-server run
 ```
 
-**3. Create your account.** Open http://127.0.0.1:8765, choose **I have an invite**, paste the owner invite and pick a username.
+**3. Create your account.** In another terminal window:
 
-You get your **passkey** (`NX-…`). It is shown **once**. Save it in your password manager: it is the only way back into your account.
+```sh
+nexus http://127.0.0.1:8765 --invite TEMP-8KQ2M7… --username ada
+```
+
+You get two things to save in your password manager. Both are shown **once**:
+
+- Your **passkey** (`NX-…`): signs you in.
+- Your **recovery key**: lets a new device read your conversations. Nobody can make a new one for you, not even the server's owner.
 
 ## Inviting friends
 
@@ -92,32 +100,37 @@ Owners and admins can also invite people with a higher rank: `/invite moderator`
 
 ## Using it
 
-**In a browser:** open your server's address. Nothing to install. It works on phones too.
-
-**In a terminal:**
-
 ```sh
 nexus chat.example.com                                       # sign in with your passkey
 nexus chat.example.com --invite TEMP-… --username ada         # create an account
 ```
 
-The terminal app remembers your session, so next time it signs you in by itself. `Tab` switches between channels and conversations, `PgUp`/`PgDn` scroll, and `Ctrl-C` quits.
+The app remembers your session, so next time it signs you in by itself. Your encryption keys are kept in a sealed file. The key to that file is in the keychain on macOS and Windows; on Linux, or with `--key-passphrase`, you choose a passphrase. `Tab` switches between channels and conversations, `PgUp`/`PgDn` scroll, and `Ctrl-C` quits.
 
-**Commands** (the same in both apps):
+**Commands:**
 
 | Command | What it does |
 |---|---|
 | `/join #channel` · `/leave` | Join or leave a channel |
 | `/dm @user message` | Send a direct message |
-| `/search words` | Search the current channel |
+| `/search words` | Search the current conversation, on this device |
 | `/who` · `/channels` · `/whoami` | People, channels, yourself |
-| `/older` | Load older messages (terminal; the web app has a button) |
+| `/verify @user` · `/verified @user` | Show the safety number to compare with them · mark it as checked |
+| `/accept @user` | Accept someone's new key, after asking them |
+| `/devices` · `/forget ID` | Your devices · remove a lost one |
+| `/recovery` | Make a new recovery key; the old one stops working |
 | `/invite [rank]` | Create an invite |
 | `/block @user` · `/unblock @user` | Stop someone's direct messages reaching you (they are not told) |
 | `/logout` | Sign out |
 | **Moderators** | `/kick @user [reason]` · `/mute @user [minutes]` · `/unmute @user` |
 | **Admins** | `/ban @user [reason]` · `/unban @user` · `/role @user member\|moderator\|admin` · `/create #name description` · `/delete #name` · `/invites` · `/revoke ID` |
 | `/deleteaccount yourname` | Delete your account and everything you wrote |
+
+**Good to know:**
+
+- Someone who comes into a channel is let in by a member who is online, and reads only what is written from then on.
+- A device that hasn't been online for 30 days misses what was sent, and is let in again by itself.
+- There is no browser app in version 2. A browser runs whatever code the server sends it, so it can't give the same promise.
 
 One device at a time: signing in somewhere new signs out the old session, so a session left open on a borrowed computer ends when you sign in at home.
 
@@ -182,7 +195,7 @@ Everything lives in the data folder (`./nexus-data` by default):
 
 | File | What it is |
 |---|---|
-| `nexus.db` | All accounts and messages, encrypted |
+| `nexus.db` | All accounts, and sealed messages that are on their way |
 | `nexus.key` | Half of the encryption key |
 
 Back up both, and keep the passphrase somewhere else. **All three are needed** to read anything. If you lose one, the data is gone, and nobody (not us either) can get it back. That is the point.
@@ -194,17 +207,18 @@ To copy the database safely while the server runs: `sqlite3 nexus.db ".backup ba
 | | |
 |---|---|
 | In transit | HTTPS/WSS between every device and your server (with Caddy or `--tls-cert`) |
-| At rest | Usernames, messages, direct messages and channel descriptions are encrypted with AES-256-GCM. Usernames are looked up with a keyed hash (HMAC), so they are never stored in the clear. Channel names, ranks and timestamps are stored in the clear. |
-| Encryption key | Argon2id (64 MiB) from your passphrase + a random salt + the key file. The passphrase is never stored. |
+| Messages | End-to-end encrypted with MLS (RFC 9420) through OpenMLS: X25519 together with ML-KEM-768, ChaCha20-Poly1305 and Ed25519. The server has no keys and refuses readable messages. |
+| On the server's disk | Usernames, names of private conversations and channel descriptions are encrypted with AES-256-GCM. Usernames are looked up with a keyed hash (HMAC). Channel names, ranks and timestamps are stored in the clear. |
+| The server's own key | Argon2id (64 MiB) from your passphrase + a random salt + the key file. The passphrase is never stored. |
 | Passkeys | Only an Argon2id hash is stored. Passkeys cannot be shown again or reset. |
 | Sessions and invites | Only SHA-256 hashes are stored. Sessions last 30 days, invites 7 days and work once. |
-| Web app | Served by your server only, with a strict Content-Security-Policy. No outside fonts, scripts or trackers. Other websites cannot connect on a visitor's behalf (Origin check). |
+| Other websites | Cannot connect on a visitor's behalf (Origin check). |
 | Limits | 30 messages per 10 seconds per connection, 4000 characters per message, sign-in within 30 seconds. |
-| Deleting | Deleting an account deletes everything it wrote. Nothing is kept. |
+| Deleting | Deleting an account deletes it and everything waiting for it on the server. Messages others have received stay on their devices. |
 
-**What it is not:** Stark NEXUS is not end-to-end encrypted. The server decrypts messages to deliver them, so **whoever runs the server, and has the passphrase, can read them.** Run it yourself, or only join servers run by people you trust.
+**What the server still sees:** who is in which conversation, when something is sent, and roughly how big it is. It can delay or lose messages, but not read, change or invent them. See [what it does not protect against](docs/end-to-end-encryption.md#what-it-does-not-protect-against).
 
-**Coming:** end-to-end encryption, so that not even the server owner can read messages. See [how it will work](docs/end-to-end-encryption.md).
+**Coming from version 1:** version 1 apps can't talk to a version 2 server, or the other way around, so everyone updates at the same time. Accounts, channels and passkeys stay. Everyone gets a recovery key the first time they sign in. Older messages are not shown any more; see [the database page](docs/database.md#coming-from-version-1). Make a backup first.
 
 ## Server options
 
@@ -227,9 +241,10 @@ The apps talk to the server over a WebSocket at `/ws` with one JSON object per m
 → {"op":"auth","passkey":"NX-ABCD2345-…"}
 ← {"type":"auth_ok","token":"…","me":{"username":"ada","role":"owner","since":1797000000},"channels":[…],"online":3}
 → {"op":"join","channel":"general"}
-← {"type":"history","channel":"general","joined":true,"messages":[…]}
-→ {"op":"msg","channel":"general","text":"hello"}
-← {"type":"msg","message":{"id":42,"channel":"general","from":"ada","role":"owner","text":"hello","ts":1797000100}}
+← {"type":"history","channel":"general","joined":true,"messages":[]}
+→ {"op":"device","device":"3f9a…"}
+← {"type":"synced","groups":[…]}
+→ {"op":"sealed","group":"ch/general/…","message":"<sealed, base64>"}
 ```
 
 `GET /health` answers `{"ok":true}` for uptime checks.
@@ -237,11 +252,12 @@ The apps talk to the server over a WebSocket at `/ws` with one JSON object per m
 ## Building and testing
 
 ```sh
-cargo test --workspace     # unit tests: protocol, encryption, database, client
-cargo build --release
+cargo test --workspace           # includes attacks on the encryption, and several people on a real server
+cargo build --workspace
+python3 tests/two_apps.py        # two real apps talking (macOS and Linux)
 ```
 
-The repository has three parts: `proto/` (the shared protocol), `server/` (the server and the web app in `server/web/index.html`) and `tui/` (the terminal app).
+The parts: `proto/` (the shared protocol), `e2e/` (the encryption), `client/` (what an app does with it), `server/` and `tui/` (the terminal app).
 
 ## Credit and licence
 

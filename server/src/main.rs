@@ -4,6 +4,7 @@
 mod crypto;
 mod db;
 mod hub;
+mod relay;
 
 use anyhow::{bail, Context, Result};
 use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
@@ -22,8 +23,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-const WEB_CLIENT: &str = include_str!("../web/index.html");
-const MAX_FRAME: usize = 64 * 1024;
+const WEB_CLIENT: &str = include_str!("../web/e2e.html");
+/// Invitations to big channels are large. Before sign-in, much less is accepted.
+const MAX_FRAME: usize = 2 * 1024 * 1024;
+const MAX_FRAME_BEFORE: usize = 16 * 1024;
 
 #[derive(Parser)]
 #[command(name = "nexus-server", version, about = "Stark NEXUS — private messaging you host yourself, by StarkMK")]
@@ -143,6 +146,20 @@ async fn main() -> Result<()> {
         Cmd::Run { bind, name, tls_cert, tls_key, strict_invites } => {
             let db = open_db(&cli)?;
             let hub = Hub::new(db, Config { name: name.clone(), members_can_invite: !strict_invites });
+            let helper = hub.clone();
+            tokio::spawn(async move {
+                let mut n = 0u32;
+                loop {
+                    let h = helper.clone();
+                    let clean = n % 720 == 0;
+                    n = n.wrapping_add(1);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if clean { let _ = h.db.lock().unwrap().e2e_clean(); }
+                        h.help_waiting();
+                    }).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
             let app = Router::new()
                 .route("/", get(web_client))
                 .route("/health", get(|| async { ([(header::CACHE_CONTROL, "no-store")], "{\"ok\":true}") }))
@@ -230,6 +247,9 @@ async fn session(socket: WebSocket, hub: Arc<Hub>) {
     while let Some(Ok(msg)) = stream.next().await {
         match msg {
             WsMessage::Text(t) => {
+                if t.len() > MAX_FRAME_BEFORE && !hub.is_authed(id) {
+                    break;
+                }
                 let keep = { let hub = hub.clone(); let t = t.to_string(); tokio::task::spawn_blocking(move || hub.handle(id, &t)).await.unwrap_or(false) };
                 if !keep {
                     break;

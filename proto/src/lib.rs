@@ -7,7 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+/// 2: messages are end-to-end encrypted, and there is no other way to send them.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Longest chat or direct message, in characters.
 pub const MAX_TEXT: usize = 4000;
 
@@ -99,6 +100,84 @@ pub enum ClientMsg {
     Unblock { target: String },
     /// Deletes your own account and everything you wrote. `confirm` must equal your username.
     DeleteAccount { confirm: String },
+
+    // End-to-end encryption. Everything called `data`, `package`, `message` or `welcome` is base64 the server can't open.
+    /// Says which device this is. The server answers with [`ServerMsg::DeviceOk`], then what waited, then [`ServerMsg::Synced`].
+    Device { device: String },
+    /// Keys others need to reach this device. `last` is used again and again when the others have run out.
+    Packages { items: Vec<String>, last: String },
+    /// Starts a conversation. The first one wins.
+    GroupStart { group: String },
+    /// Changes who is in a conversation, or its keys. Only accepted if nobody else changed it first.
+    Commit { group: String, epoch: u64, message: String, #[serde(default)] welcome: Option<String>, #[serde(default)] added: Vec<DeviceRef>, #[serde(default)] removed: Vec<DeviceRef> },
+    Sealed { group: String, message: String },
+    /// Everything up to and including `n` is handled and can be deleted.
+    Ack { n: u64 },
+    /// This device lost its place in a conversation and needs a new invitation.
+    Rejoin { group: String },
+    BackupPut { data: String },
+    BackupGet,
+    Devices,
+    DeviceRemove { device: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DeviceRef {
+    pub user: String,
+    pub device: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Invited {
+    pub user: String,
+    pub device: String,
+    pub package: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DeviceInfo {
+    pub device: String,
+    pub created: i64,
+    pub seen: i64,
+    pub this: bool,
+}
+
+/// What a delivery is.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Message,
+    Commit,
+    Welcome,
+    /// This device's own change was accepted.
+    Accepted,
+    /// The server can't keep this device up to date in the conversation: start again.
+    Reset,
+}
+impl Kind {
+    pub fn as_i64(self) -> i64 { self as i64 }
+    pub fn from_i64(v: i64) -> Kind {
+        match v { 0 => Kind::Message, 1 => Kind::Commit, 2 => Kind::Welcome, 3 => Kind::Accepted, _ => Kind::Reset }
+    }
+}
+
+/// Which conversation a group belongs to: `dm/ada/bob/<random>` or `ch/general/<random>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Talk {
+    Direct(String, String),
+    Channel(String),
+}
+impl Talk {
+    pub fn of(group: &str) -> Option<Talk> {
+        let p: Vec<&str> = group.split('/').collect();
+        let random = |r: &str| r.len() == 32 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if group != group.to_ascii_lowercase() { return None; }
+        match p.as_slice() {
+            ["dm", a, b, r] if random(r) && a < b && valid_username(a) && valid_username(b) => Some(Talk::Direct((*a).into(), (*b).into())),
+            ["ch", c, r] if random(r) && valid_channel(c) => Some(Talk::Channel((*c).into())),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -187,6 +266,18 @@ pub enum ServerMsg {
     /// This session ended (signed in elsewhere, kicked, banned, account deleted).
     SignedOut { reason: String },
     Ok { text: String },
+
+    DeviceOk { left: usize },
+    /// One sealed delivery. `n` only goes up.
+    Relay { n: u64, group: String, kind: Kind, data: String },
+    /// Everything that waited is delivered. `groups`: the conversations this device is in.
+    Synced { groups: Vec<String> },
+    GroupStarted { group: String, ok: bool },
+    CommitRefused { group: String },
+    /// Asks one device to bring a conversation up to date.
+    Wants { group: String, epoch: u64, add: Vec<Invited>, remove: Vec<DeviceRef> },
+    Backup { data: Option<String> },
+    DeviceList { items: Vec<DeviceInfo> },
 }
 
 impl ServerMsg {
